@@ -1,6 +1,8 @@
 package markers
 
 import (
+	"context"
+	"strings"
 	"testing"
 
 	"github.com/uug-ai/models/pkg/models"
@@ -8,6 +10,7 @@ import (
 	"go.mongodb.org/mongo-driver/bson"
 	"go.mongodb.org/mongo-driver/bson/primitive"
 	"go.mongodb.org/mongo-driver/mongo"
+	"go.mongodb.org/mongo-driver/mongo/options"
 )
 
 // trackMarkers is the shape the analysers produce: one marker per tracked
@@ -260,5 +263,47 @@ func TestDenormBatchEmptyMarkerWritesNothing(t *testing.T) {
 	}
 	if len(batch.markerOptions.models(1, true))+len(batch.markerRanges) != 0 {
 		t.Error("empty marker must not produce option or range writes")
+	}
+}
+
+// offlineDB is a database handle on a client that is never connected: fine for
+// paths that must complete without issuing a command, and a loud failure for
+// any path that does.
+func offlineDB(t *testing.T) *mongo.Database {
+	t.Helper()
+	client, err := mongo.NewClient(options.Client().ApplyURI("mongodb://127.0.0.1:1/?connectTimeoutMS=1&serverSelectionTimeoutMS=1"))
+	if err != nil {
+		t.Fatalf("new client: %v", err)
+	}
+	return client.Database("offline")
+}
+
+// TestDenormBatchFlushEmptyIssuesNoCommand: an empty batch (or one whose markers
+// carry nothing) completes without touching the database at all.
+func TestDenormBatchFlushEmptyIssuesNoCommand(t *testing.T) {
+	batch := newDenormBatch(1)
+	batch.add(models.Marker{OrganisationId: primitive.NewObjectID().Hex(), MediaKeys: []string{"x.mp4"}})
+	if err := batch.flush(context.Background(), offlineDB(t), true, nil); err != nil {
+		t.Fatalf("flush of an empty batch = %v, want nil without any command", err)
+	}
+}
+
+// TestDenormBatchFlushRejectsBadMediaId: the legacy by-id path still refuses a
+// malformed id, and does so before issuing a write for it.
+func TestDenormBatchFlushRejectsBadMediaId(t *testing.T) {
+	marker := trackMarkers(primitive.NewObjectID(), "")[0]
+	marker.MediaKeys = nil
+	batch := newDenormBatch(1)
+	batch.add(marker)
+	if len(batch.overlap) != 1 {
+		t.Fatalf("overlap fallbacks = %d, want 1", len(batch.overlap))
+	}
+	// Strip the projections so the only scheduled write is the media one.
+	batch.markerOptions, batch.categoryOptions = optionSet{}, optionSet{}
+	batch.markerRanges = nil
+
+	err := batch.flush(context.Background(), offlineDB(t), true, []string{"not-an-object-id"})
+	if err == nil || !strings.Contains(err.Error(), "invalid mediaId format") {
+		t.Fatalf("flush with a malformed mediaId = %v, want an invalid mediaId error", err)
 	}
 }

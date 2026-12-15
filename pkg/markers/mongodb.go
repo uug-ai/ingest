@@ -9,6 +9,7 @@ import (
 	"github.com/uug-ai/ingest/internal/projectfilter"
 	"github.com/uug-ai/models/pkg/models"
 	"github.com/uug-ai/trace/pkg/opentelemetry"
+	"golang.org/x/sync/errgroup"
 
 	"go.mongodb.org/mongo-driver/bson"
 	"go.mongodb.org/mongo-driver/bson/primitive"
@@ -208,10 +209,11 @@ func addMarker(ctxTracer context.Context, tracer *opentelemetry.Tracer, client *
 // value, ranges bulked, one update per recording). The post-image of each
 // marker is not returned: the only caller, Store.UpsertMarkers, discards it.
 //
-// It is one span and one timeout for the whole batch. A failure anywhere
-// returns the error for the entire batch; every write is idempotent, so the
-// ingest core's at-least-once redelivery of the batch converges rather than
-// duplicating.
+// It is one span and one timeout for the whole batch, and the commands are
+// sent concurrently (see denormBatch.flush), so the batch costs about one round
+// trip of wall-clock time. A failure anywhere cancels the rest and returns the
+// error for the entire batch; every write is idempotent, so the ingest core's
+// at-least-once redelivery of the batch converges rather than duplicating.
 func upsertMarkersBatch(ctxTracer context.Context, tracer *opentelemetry.Tracer, client *mongo.Client, markers []models.Marker) error {
 	if len(markers) == 0 {
 		return nil
@@ -248,10 +250,19 @@ func upsertMarkersBatch(ctxTracer context.Context, tracer *opentelemetry.Tracer,
 		batch.add(marker)
 	}
 
-	if _, err := db.Collection(MARKERS_COLLECTION).BulkWrite(ctx, markerModels, options.BulkWrite().SetOrdered(true)); err != nil {
+	// The marker bulk and the denormalised projections are independent: no
+	// projection references a marker's _id, and the projections' filters are
+	// keyed on the marker's own identity. Send them at the same time so the
+	// whole batch costs one round trip of wall-clock time.
+	g, ctx := errgroup.WithContext(ctx)
+	g.Go(func() error {
+		_, err := db.Collection(MARKERS_COLLECTION).BulkWrite(ctx, markerModels, options.BulkWrite().SetOrdered(true))
 		return err
-	}
-	return batch.flush(ctx, db, true, nil)
+	})
+	g.Go(func() error {
+		return batch.flush(ctx, db, true, nil)
+	})
+	return g.Wait()
 }
 
 // markerUpsertFilter is the marker's stable identity. It is a function rather

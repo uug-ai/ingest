@@ -5,6 +5,7 @@ import (
 	"fmt"
 
 	"github.com/uug-ai/models/pkg/models"
+	"golang.org/x/sync/errgroup"
 
 	"go.mongodb.org/mongo-driver/bson"
 	"go.mongodb.org/mongo-driver/bson/primitive"
@@ -312,33 +313,51 @@ func (b *denormBatch) add(marker models.Marker) {
 }
 
 // flush writes the accumulated side effects, one command per non-empty
-// collection: the four option vocabularies, the three range collections and
-// the media updates. idempotent selects the *_ranges write mode (see
-// writeRanges). mediaIds is the legacy by-id authoring path of
-// AddMarkerToMongodb and applies to markers that name no recording key.
+// collection, and sends those commands concurrently: the four option
+// vocabularies, the three range collections and the media updates touch
+// disjoint collections (or disjoint media documents) and none of them depends
+// on another's result, so the batch costs one round trip of wall-clock time
+// rather than eight. The first failure cancels the rest and is returned;
+// every write is idempotent, so a retry of the whole batch converges.
+//
+// idempotent selects the *_ranges write mode (see writeRanges). mediaIds is
+// the legacy by-id authoring path of AddMarkerToMongodb and applies to markers
+// that name no recording key.
 func (b *denormBatch) flush(ctx context.Context, db *mongo.Database, idempotent bool, mediaIds []string) error {
-	if err := bulkUpsert(ctx, db.Collection(MARKER_OPTIONS_COLLECTION), b.markerOptions.models(b.now, true)); err != nil {
-		return fmt.Errorf("failed to upsert marker options: %w", err)
+	g, ctx := errgroup.WithContext(ctx)
+	run := func(what string, write func(ctx context.Context) error) {
+		g.Go(func() error {
+			if err := write(ctx); err != nil {
+				return fmt.Errorf("failed to %s: %w", what, err)
+			}
+			return nil
+		})
 	}
-	if err := writeRanges(ctx, db.Collection(MARKER_OPTION_RANGES_COLLECTION), b.markerRanges, idempotent); err != nil {
-		return fmt.Errorf("failed to write marker ranges: %w", err)
-	}
-	if err := bulkUpsert(ctx, db.Collection(MARKER_TAG_OPTIONS_COLLECTION), b.tagOptions.models(b.now, false)); err != nil {
-		return fmt.Errorf("failed to upsert tag options: %w", err)
-	}
-	if err := writeRanges(ctx, db.Collection(MARKER_TAG_OPTION_RANGES_COLLECTION), b.tagRanges, idempotent); err != nil {
-		return fmt.Errorf("failed to write tag ranges: %w", err)
-	}
-	if err := bulkUpsert(ctx, db.Collection(MARKER_EVENT_OPTIONS_COLLECTION), b.eventOptions.models(b.now, false)); err != nil {
-		return fmt.Errorf("failed to upsert event options: %w", err)
-	}
-	if err := writeRanges(ctx, db.Collection(MARKER_EVENT_OPTION_RANGES_COLLECTION), b.eventRanges, idempotent); err != nil {
-		return fmt.Errorf("failed to write event ranges: %w", err)
-	}
-	if err := bulkUpsert(ctx, db.Collection(MARKER_CATEGORY_OPTIONS_COLLECTION), b.categoryOptions.models(b.now, false)); err != nil {
-		return fmt.Errorf("failed to upsert category options: %w", err)
-	}
-	return b.flushMedia(ctx, db.Collection(MEDIA_COLLECTION), mediaIds)
+
+	run("upsert marker options", func(ctx context.Context) error {
+		return bulkUpsert(ctx, db.Collection(MARKER_OPTIONS_COLLECTION), b.markerOptions.models(b.now, true))
+	})
+	run("write marker ranges", func(ctx context.Context) error {
+		return writeRanges(ctx, db.Collection(MARKER_OPTION_RANGES_COLLECTION), b.markerRanges, idempotent)
+	})
+	run("upsert tag options", func(ctx context.Context) error {
+		return bulkUpsert(ctx, db.Collection(MARKER_TAG_OPTIONS_COLLECTION), b.tagOptions.models(b.now, false))
+	})
+	run("write tag ranges", func(ctx context.Context) error {
+		return writeRanges(ctx, db.Collection(MARKER_TAG_OPTION_RANGES_COLLECTION), b.tagRanges, idempotent)
+	})
+	run("upsert event options", func(ctx context.Context) error {
+		return bulkUpsert(ctx, db.Collection(MARKER_EVENT_OPTIONS_COLLECTION), b.eventOptions.models(b.now, false))
+	})
+	run("write event ranges", func(ctx context.Context) error {
+		return writeRanges(ctx, db.Collection(MARKER_EVENT_OPTION_RANGES_COLLECTION), b.eventRanges, idempotent)
+	})
+	run("upsert category options", func(ctx context.Context) error {
+		return bulkUpsert(ctx, db.Collection(MARKER_CATEGORY_OPTIONS_COLLECTION), b.categoryOptions.models(b.now, false))
+	})
+	b.flushMedia(run, db.Collection(MEDIA_COLLECTION), mediaIds)
+
+	return g.Wait()
 }
 
 func bulkUpsert(ctx context.Context, col *mongo.Collection, writeModels []mongo.WriteModel) error {
@@ -349,8 +368,8 @@ func bulkUpsert(ctx context.Context, col *mongo.Collection, writeModels []mongo.
 	return err
 }
 
-// flushMedia resolves the recording(s) each marker belongs to in one of three
-// ways, in priority order:
+// flushMedia schedules the media updates on the batch's group. It resolves the
+// recording(s) each marker belongs to in one of three ways, in priority order:
 //
 //  1. Explicit media keys on the marker (authoritative). The producer knows
 //     exactly which recording(s) the marker was derived from (media.videoFile),
@@ -361,15 +380,21 @@ func bulkUpsert(ctx context.Context, col *mongo.Collection, writeModels []mongo.
 //  2. Explicit media _ids (legacy by-id authoring path). Stamp those docs,
 //     still guarded by timestamp overlap.
 //  3. No explicit reference. Fall back to timestamp overlap on the device.
-func (b *denormBatch) flushMedia(ctx context.Context, mediaCol *mongo.Collection, mediaIds []string) error {
+//
+// Each update is its own write, so the recordings of a batch are tagged in
+// parallel; two updates never target the same document unless an overlap
+// fallback happens to cover a keyed recording, and Mongo serialises those.
+func (b *denormBatch) flushMedia(run func(string, func(context.Context) error), mediaCol *mongo.Collection, mediaIds []string) {
 	for _, m := range b.media {
 		update, ok := m.update()
 		if !ok {
 			continue
 		}
-		if _, err := mediaCol.UpdateMany(ctx, m.filter, update); err != nil {
-			return fmt.Errorf("failed to update media by key with marker data: %w", err)
-		}
+		filter := m.filter
+		run("update media by key with marker data", func(ctx context.Context) error {
+			_, err := mediaCol.UpdateMany(ctx, filter, update)
+			return err
+		})
 	}
 
 	for _, marker := range b.overlap {
@@ -382,14 +407,19 @@ func (b *denormBatch) flushMedia(ctx context.Context, mediaCol *mongo.Collection
 				}
 				mediaObjectId, err := primitive.ObjectIDFromHex(mediaId)
 				if err != nil {
-					return fmt.Errorf("invalid mediaId format: %w", err)
+					run("parse mediaId", func(context.Context) error {
+						return fmt.Errorf("invalid mediaId format: %w", err)
+					})
+					continue
 				}
 				if !ok {
 					continue
 				}
-				if _, err := mediaCol.UpdateOne(ctx, mediaIdFilter(marker, mediaObjectId), update); err != nil {
-					return fmt.Errorf("failed to update media with marker data: %w", err)
-				}
+				filter := mediaIdFilter(marker, mediaObjectId)
+				run("update media with marker data", func(ctx context.Context) error {
+					_, err := mediaCol.UpdateOne(ctx, filter, update)
+					return err
+				})
 			}
 		default:
 			// No explicit reference: media that overlap with the marker in time
@@ -398,12 +428,13 @@ func (b *denormBatch) flushMedia(ctx context.Context, mediaCol *mongo.Collection
 			if !ok {
 				continue
 			}
-			if _, err := mediaCol.UpdateMany(ctx, mediaOverlapFilter(marker), update); err != nil {
-				return fmt.Errorf("failed to update overlapping media with marker data: %w", err)
-			}
+			filter := mediaOverlapFilter(marker)
+			run("update overlapping media with marker data", func(ctx context.Context) error {
+				_, err := mediaCol.UpdateMany(ctx, filter, update)
+				return err
+			})
 		}
 	}
-	return nil
 }
 
 // singleMediaUpdate is the per-marker media update used by the fallback paths
