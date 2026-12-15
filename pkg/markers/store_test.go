@@ -470,6 +470,11 @@ func TestMediaOverlapFilter(t *testing.T) {
 	if start, _ := filter["startTimestamp"].(bson.M); start["$lte"] != int64(1010) {
 		t.Errorf("startTimestamp = %v, want $lte 1010", filter["startTimestamp"])
 	}
+	// The lower bound gives the (organisationId, deviceKey, startTimestamp)
+	// indexes a range to scan; without it Mongo walked the device's history.
+	if start, _ := filter["startTimestamp"].(bson.M); start["$gte"] != int64(1000)-MEDIA_OVERLAP_LOOKBACK {
+		t.Errorf("startTimestamp = %v, want $gte %d", filter["startTimestamp"], int64(1000)-MEDIA_OVERLAP_LOOKBACK)
+	}
 	if end, _ := filter["endTimestamp"].(bson.M); end["$gte"] != int64(1000) {
 		t.Errorf("endTimestamp = %v, want $gte 1000", filter["endTimestamp"])
 	}
