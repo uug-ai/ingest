@@ -89,13 +89,15 @@ func NewStore(client *mongo.Client, tracer *opentelemetry.Tracer) *Store {
 // UpsertMarkers writes each marker idempotently (keyed by identity) together
 // with its denormalised projections. It satisfies ingest.MarkerStore so the
 // orchestrator can use it as a sink without importing this package's Mongo deps.
+//
+// The whole slice is written as one batch: one bulk of marker upserts plus one
+// command per denormalised collection, however many markers the caller hands
+// over. A producer that has several markers for one recording — the analysers
+// emit one per tracked object — should therefore collect them and call this
+// once rather than per marker; the cost of the write is round trips, and a
+// batch of twenty markers costs the same handful of them as a batch of one.
 func (s *Store) UpsertMarkers(ctx context.Context, markers []models.Marker) error {
-	for i := range markers {
-		if _, err := UpsertMarkerToMongodb(ctx, s.tracer, s.client, markers[i]); err != nil {
-			return classifyWriteError(err)
-		}
-	}
-	return nil
+	return classifyWriteError(upsertMarkersBatch(ctx, s.tracer, s.client, markers))
 }
 
 // permanentWriteError marks a Mongo write failure the ingest core must not retry:
@@ -108,7 +110,7 @@ func (s *Store) UpsertMarkers(ctx context.Context, markers []models.Marker) erro
 // core — are unaffected.
 type permanentWriteError struct{ err error }
 
-func (e permanentWriteError) Error() string  { return e.err.Error() }
+func (e permanentWriteError) Error() string   { return e.err.Error() }
 func (e permanentWriteError) Unwrap() error   { return e.err }
 func (e permanentWriteError) Permanent() bool { return true }
 

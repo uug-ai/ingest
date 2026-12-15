@@ -689,3 +689,83 @@ func TestClassifyWriteError(t *testing.T) {
 		})
 	}
 }
+
+// TestStoreUpsertMarkersBatch is the many-marker path against a real Mongo: a
+// recording's worth of per-track markers goes out as one batch and lands as
+// one marker per track, one option per distinct name, one range per marker and
+// a single merged update on the recording — and a redelivery of the same batch
+// converges instead of duplicating any of it.
+func TestStoreUpsertMarkersBatch(t *testing.T) {
+	uri := os.Getenv("MARKERS_TEST_MONGO_URI")
+	if uri == "" {
+		t.Skip("set MARKERS_TEST_MONGO_URI to run the markers batch integration test")
+	}
+
+	ctx := context.Background()
+	client, err := mongo.Connect(ctx, options.Client().ApplyURI(uri))
+	if err != nil {
+		t.Fatalf("connect: %v", err)
+	}
+	defer func() { _ = client.Disconnect(context.Background()) }()
+
+	dbName := fmt.Sprintf("markers_batch_test_%d", time.Now().UnixNano())
+	origDB := DatabaseName
+	DatabaseName = dbName
+	defer func() {
+		DatabaseName = origDB
+		_ = client.Database(dbName).Drop(context.Background())
+	}()
+	db := client.Database(dbName)
+
+	organisation := primitive.NewObjectID()
+	projectId := models.DefaultProjectId(organisation)
+	const mediaKey = "demo/2026/12/15/rec.mp4"
+	if _, err := db.Collection(MEDIA_COLLECTION).InsertOne(ctx, models.Media{
+		VideoFile:      mediaKey,
+		DeviceKey:      "dublin",
+		OrganisationId: organisation.Hex(),
+		ProjectId:      &projectId,
+	}); err != nil {
+		t.Fatalf("insert media: %v", err)
+	}
+
+	markers := trackMarkers(organisation, mediaKey)
+	store := NewStore(client, nil)
+	for i := 0; i < 2; i++ {
+		if err := store.UpsertMarkers(ctx, markers); err != nil {
+			t.Fatalf("batch upsert %d: %v", i, err)
+		}
+	}
+
+	if got := count(t, ctx, db, MARKERS_COLLECTION, bson.M{"organisationId": organisation.Hex()}); got != int64(len(markers)) {
+		t.Errorf("marker documents after two batch upserts = %d, want %d (one per track)", got, len(markers))
+	}
+	if got := count(t, ctx, db, MARKERS_COLLECTION, bson.M{"name": "pedestrian", "projectId": projectId}); got != 3 {
+		t.Errorf("pedestrian markers carrying the project = %d, want 3", got)
+	}
+	if got := count(t, ctx, db, MARKER_OPTIONS_COLLECTION, bson.M{"organisationId": organisation.Hex()}); got != 2 {
+		t.Errorf("marker option documents = %d, want 2 (pedestrian, cyclist)", got)
+	}
+	if got := count(t, ctx, db, MARKER_OPTION_RANGES_COLLECTION, bson.M{"organisationId": organisation.Hex()}); got != int64(len(markers)) {
+		t.Errorf("range documents = %d, want %d (one per marker, idempotent on replay)", got, len(markers))
+	}
+	if got := count(t, ctx, db, MARKER_CATEGORY_OPTIONS_COLLECTION, bson.M{"value": "classification", "organisationId": organisation.Hex()}); got != 1 {
+		t.Errorf("category option documents = %d, want 1", got)
+	}
+
+	var media models.Media
+	if err := db.Collection(MEDIA_COLLECTION).FindOne(ctx, bson.M{"videoFile": mediaKey}).Decode(&media); err != nil {
+		t.Fatalf("read media: %v", err)
+	}
+	if len(media.MarkerNames) != 2 || len(media.CategoryNames) != 1 {
+		t.Errorf("media names = %v / %v, want [pedestrian cyclist] / [classification]", media.MarkerNames, media.CategoryNames)
+	}
+	// markerSummary is append-only by design (a replay appends again, as the
+	// per-marker writer always did); one batch contributes one entry per marker.
+	if got := len(media.MarkerSummary); got != 2*len(markers) {
+		t.Errorf("markerSummary entries after two batches = %d, want %d", got, 2*len(markers))
+	}
+	if media.MarkerSummary[0].Name != "pedestrian" || media.MarkerSummary[len(markers)-1].Name != "cyclist" {
+		t.Errorf("markerSummary order = %v, want marker order within a batch", media.MarkerSummary)
+	}
+}
