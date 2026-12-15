@@ -186,298 +186,72 @@ func addMarker(ctxTracer context.Context, tracer *opentelemetry.Tracer, client *
 		marker.Id = res.InsertedID.(primitive.ObjectID)
 	}
 
-	// As part of the marker we also need to insert into some other collections for performance reasons.
-	// For example on the media page we have marker options, marker event options, marker tag options, marker category options.
-	//
-	// Options are project-owned vocabulary: the same value may exist independently
-	// in two projects, and each project's dropdown must only expose its own values.
-	// The default-project predicate also adopts and backfills legacy unstamped
-	// options instead of creating duplicates during rollout.
-
-	// Collections for tracking unique entries
-	nameSet := make(map[string]struct{})
-	tagSet := make(map[string]struct{})
-	eventSet := make(map[string]struct{})
-	categorySet := make(map[string]struct{})
-
-	// Slices for bulk operations
-	var markerOptUpserts []mongo.WriteModel
-	var tagOptUpserts []mongo.WriteModel
-	var eventOptUpserts []mongo.WriteModel
-	var categoryOptUpserts []mongo.WriteModel
-
-	// Slices for range documents
-	var markerRangeDocs []any
-	var tagRangeDocs []any
-	var eventRangeDocs []any
-
-	now := time.Now().Unix()
-
-	// marker option upsert
-	if marker.Name != "" {
-		if _, exists := nameSet[marker.Name]; !exists {
-			nameSet[marker.Name] = struct{}{}
-			categoryNamesList := make([]string, 0)
-			for _, cat := range marker.Categories {
-				if cat.Name != "" {
-					categoryNamesList = append(categoryNamesList, cat.Name)
-				}
-			}
-			up := mongo.NewUpdateOneModel()
-			up.SetFilter(optionUpsertFilter(marker, marker.Name))
-			up.SetUpdate(bson.M{
-				"$setOnInsert": bson.M{
-					"value":          marker.Name,
-					"text":           marker.Name,
-					"organisationId": marker.OrganisationId,
-					"createdAt":      now,
-				},
-				"$set": optionSetDoc(now, marker.ProjectId),
-				"$addToSet": bson.M{
-					"categories": bson.M{"$each": categoryNamesList},
-				},
-			})
-			up.SetUpsert(true)
-			markerOptUpserts = append(markerOptUpserts, up)
-		}
-		markerRangeDocs = append(markerRangeDocs, rangeDoc(bson.M{
-			"value":          marker.Name,
-			"text":           marker.Name,
-			"organisationId": marker.OrganisationId,
-			"start":          marker.StartTimestamp,
-			"end":            marker.EndTimestamp,
-			"deviceId":       marker.DeviceId,
-			"groupId":        marker.GroupId,
-			"createdAt":      now,
-		}, marker.ProjectId))
-	}
-
-	// tags
-	for _, tag := range marker.Tags {
-		if tag.Name == "" {
-			continue
-		}
-		if _, exists := tagSet[tag.Name]; !exists {
-			tagSet[tag.Name] = struct{}{}
-			up := mongo.NewUpdateOneModel()
-			up.SetFilter(optionUpsertFilter(marker, tag.Name))
-			up.SetUpdate(bson.M{
-				"$setOnInsert": bson.M{
-					"value":          tag.Name,
-					"text":           tag.Name,
-					"organisationId": marker.OrganisationId,
-					"createdAt":      now,
-				},
-				"$set": optionSetDoc(now, marker.ProjectId),
-			})
-			up.SetUpsert(true)
-			tagOptUpserts = append(tagOptUpserts, up)
-		}
-		tagRangeDocs = append(tagRangeDocs, rangeDoc(bson.M{
-			"value":          tag.Name,
-			"text":           tag.Name,
-			"organisationId": marker.OrganisationId,
-			"start":          marker.StartTimestamp,
-			"end":            marker.EndTimestamp,
-			"deviceId":       marker.DeviceId,
-			"groupId":        marker.GroupId,
-			"createdAt":      now,
-		}, marker.ProjectId))
-	}
-
-	// events
-	for _, event := range marker.Events {
-		if event.Name == "" {
-			continue
-		}
-		if _, exists := eventSet[event.Name]; !exists {
-			eventSet[event.Name] = struct{}{}
-			up := mongo.NewUpdateOneModel()
-			up.SetFilter(optionUpsertFilter(marker, event.Name))
-			up.SetUpdate(bson.M{
-				"$setOnInsert": bson.M{
-					"value":          event.Name,
-					"text":           event.Name,
-					"organisationId": marker.OrganisationId,
-					"createdAt":      now,
-				},
-				"$set": optionSetDoc(now, marker.ProjectId),
-			})
-			up.SetUpsert(true)
-			eventOptUpserts = append(eventOptUpserts, up)
-		}
-		eventRangeDocs = append(eventRangeDocs, rangeDoc(bson.M{
-			"value":          event.Name,
-			"text":           event.Name,
-			"organisationId": marker.OrganisationId,
-			"start":          event.StartTimestamp,
-			"end":            event.EndTimestamp,
-			"deviceId":       marker.DeviceId,
-			"groupId":        marker.GroupId,
-			"createdAt":      now,
-			"updatedAt":      now,
-		}, marker.ProjectId))
-	}
-
-	// categories
-	for _, category := range marker.Categories {
-		if category.Name == "" {
-			continue
-		}
-		if _, exists := categorySet[category.Name]; !exists {
-			categorySet[category.Name] = struct{}{}
-			up := mongo.NewUpdateOneModel()
-			up.SetFilter(optionUpsertFilter(marker, category.Name))
-			up.SetUpdate(bson.M{
-				"$setOnInsert": bson.M{
-					"value":          category.Name,
-					"text":           category.Name,
-					"organisationId": marker.OrganisationId,
-					"createdAt":      now,
-				},
-				"$set": optionSetDoc(now, marker.ProjectId),
-			})
-			up.SetUpsert(true)
-			categoryOptUpserts = append(categoryOptUpserts, up)
-		}
-	}
-
-	// Execute bulk operations for marker options
-	if len(markerOptUpserts) > 0 {
-		markerOptCol := db.Collection(MARKER_OPTIONS_COLLECTION)
-		if _, err := markerOptCol.BulkWrite(ctx, markerOptUpserts); err != nil {
-			return marker, fmt.Errorf("failed to upsert marker options: %w", err)
-		}
-	}
-
-	// Write marker option ranges
-	if err := writeRanges(ctx, db.Collection(MARKER_OPTION_RANGES_COLLECTION), markerRangeDocs, idempotent); err != nil {
-		return marker, fmt.Errorf("failed to write marker ranges: %w", err)
-	}
-
-	// Execute bulk operations for tag options
-	if len(tagOptUpserts) > 0 {
-		tagOptCol := db.Collection(MARKER_TAG_OPTIONS_COLLECTION)
-		if _, err := tagOptCol.BulkWrite(ctx, tagOptUpserts); err != nil {
-			return marker, fmt.Errorf("failed to upsert tag options: %w", err)
-		}
-	}
-
-	// Write tag option ranges
-	if err := writeRanges(ctx, db.Collection(MARKER_TAG_OPTION_RANGES_COLLECTION), tagRangeDocs, idempotent); err != nil {
-		return marker, fmt.Errorf("failed to write tag ranges: %w", err)
-	}
-
-	// Execute bulk operations for event options
-	if len(eventOptUpserts) > 0 {
-		eventOptCol := db.Collection(MARKER_EVENT_OPTIONS_COLLECTION)
-		if _, err := eventOptCol.BulkWrite(ctx, eventOptUpserts); err != nil {
-			return marker, fmt.Errorf("failed to upsert event options: %w", err)
-		}
-	}
-
-	// Write event option ranges
-	if err := writeRanges(ctx, db.Collection(MARKER_EVENT_OPTION_RANGES_COLLECTION), eventRangeDocs, idempotent); err != nil {
-		return marker, fmt.Errorf("failed to write event ranges: %w", err)
-	}
-
-	// Execute bulk operations for category options
-	if len(categoryOptUpserts) > 0 {
-		categoryOptCol := db.Collection(MARKER_CATEGORY_OPTIONS_COLLECTION)
-		if _, err := categoryOptCol.BulkWrite(ctx, categoryOptUpserts); err != nil {
-			return marker, fmt.Errorf("failed to upsert category options: %w", err)
-		}
-	}
-
-	// Media tagging: denormalise the marker/tag/event names onto the media docs so
-	// the frontend can list them without a join. The recording(s) a marker belongs
-	// to are resolved in one of three ways, in priority order:
-	//
-	//  1. Explicit media keys on the marker (authoritative). The producer knows
-	//     exactly which recording(s) the marker was derived from (media.videoFile),
-	//     so stamp those recordings directly — scoped to the marker's device and
-	//     organisation so a caller can only tag media it owns (see
-	//     mediaDeviceScope for why the device predicate is "deviceKey"), and
-	//     with NO timestamp guard, since the key is the source of truth (immune
-	//     to timing/fps drift).
-	//  2. Explicit media _ids (legacy by-id authoring path). Stamp those docs,
-	//     still guarded by timestamp overlap.
-	//  3. No explicit reference. Fall back to timestamp overlap on the device.
-	markerNames, tagNames, eventNames, categoryNames := markerDenormNames(marker)
-	updateDoc := bson.M{}
-	if len(markerNames) > 0 {
-		updateDoc["markerNames"] = bson.M{"$each": markerNames}
-	}
-	if len(tagNames) > 0 {
-		updateDoc["tagNames"] = bson.M{"$each": tagNames}
-	}
-	if len(eventNames) > 0 {
-		updateDoc["eventNames"] = bson.M{"$each": eventNames}
-	}
-	if len(categoryNames) > 0 {
-		updateDoc["categoryNames"] = bson.M{"$each": categoryNames}
-	}
-
-	// Combined update: $addToSet keeps the flat name arrays deduped for filtering,
-	// while $push appends a per-occurrence markerSummary entry for display. The
-	// $slice bounds the array so busy devices can't grow a media doc without limit
-	// (keeps the most recent markerSummaryMaxEntries entries).
-	update := bson.M{}
-	if len(updateDoc) > 0 {
-		update["$addToSet"] = updateDoc
-	}
-	if summary, ok := markerSummaryEntry(marker); ok {
-		update["$push"] = bson.M{
-			"markerSummary": bson.M{
-				"$each":  []bson.M{summary},
-				"$slice": -markerSummaryMaxEntries,
-			},
-		}
-	}
-	switch {
-	case len(marker.MediaKeys) > 0:
-		if len(update) > 0 {
-			mediaCol := db.Collection(MEDIA_COLLECTION)
-			for _, key := range marker.MediaKeys {
-				if key == "" {
-					continue
-				}
-				if _, err := mediaCol.UpdateMany(ctx, mediaLinkFilter(marker, key), update); err != nil {
-					return marker, fmt.Errorf("failed to update media by key with marker data: %w", err)
-				}
-			}
-		}
-
-	case len(mediaIds) > 0:
-		for _, mediaId := range mediaIds {
-			if mediaId == "" {
-				continue
-			}
-			mediaObjectId, err := primitive.ObjectIDFromHex(mediaId)
-			if err != nil {
-				return marker, fmt.Errorf("invalid mediaId format: %w", err)
-			}
-			if len(update) > 0 {
-				mediaCol := db.Collection(MEDIA_COLLECTION)
-				if _, err := mediaCol.UpdateOne(ctx, mediaIdFilter(marker, mediaObjectId), update); err != nil {
-					return marker, fmt.Errorf("failed to update media with marker data: %w", err)
-				}
-			}
-		}
-
-	default:
-		// No explicit reference: media that overlap with the marker in time may
-		// still exist. Update those (device + timestamp overlap) so the frontend
-		// can list the names without a join.
-		if len(update) > 0 {
-			mediaCol := db.Collection(MEDIA_COLLECTION)
-			if _, err := mediaCol.UpdateMany(ctx, mediaOverlapFilter(marker), update); err != nil {
-				return marker, fmt.Errorf("failed to update overlapping media with marker data: %w", err)
-			}
-		}
+	// The denormalised projections — option vocabularies, *_ranges documents and
+	// media tagging — are built and flushed by denormBatch, the same accumulator
+	// upsertMarkersBatch uses for many markers at once, so both entry points write
+	// exactly the same documents.
+	batch := newDenormBatch(time.Now().Unix())
+	batch.add(marker)
+	if err := batch.flush(ctx, db, idempotent, mediaIds); err != nil {
+		return marker, err
 	}
 
 	return marker, nil
+}
+
+// upsertMarkersBatch is the many-marker form of UpsertMarkerToMongodb: every
+// marker is upserted by its stable identity, but the whole set costs one
+// command per collection instead of five per marker. The marker documents go
+// out as a single ordered bulk of upserts — ordered so two markers that share an
+// identity resolve exactly as consecutive single upserts would — and the
+// denormalised projections are merged by denormBatch (options deduplicated by
+// value, ranges bulked, one update per recording). The post-image of each
+// marker is not returned: the only caller, Store.UpsertMarkers, discards it.
+//
+// It is one span and one timeout for the whole batch. A failure anywhere
+// returns the error for the entire batch; every write is idempotent, so the
+// ingest core's at-least-once redelivery of the batch converges rather than
+// duplicating.
+func upsertMarkersBatch(ctxTracer context.Context, tracer *opentelemetry.Tracer, client *mongo.Client, markers []models.Marker) error {
+	if len(markers) == 0 {
+		return nil
+	}
+
+	ctx := ctxTracer
+	if tracer != nil {
+		spanCtx, span := tracer.CreateSpan(ctxTracer, map[string]string{
+			"markers.count": fmt.Sprintf("%d", len(markers)),
+		})
+		defer span.End()
+		ctx = spanCtx
+	}
+
+	ctx, cancel := context.WithTimeout(ctx, TIMEOUT)
+	defer cancel()
+
+	db := client.Database(DatabaseName)
+	now := time.Now().UTC().Truncate(time.Millisecond)
+
+	batch := newDenormBatch(now.Unix())
+	markerModels := make([]mongo.WriteModel, 0, len(markers))
+	for _, marker := range markers {
+		marker.ProjectId = resolveMarkerProject(marker)
+		marker = markerWithWriteAudit(marker, now)
+		update, err := markerUpsertPipeline(marker)
+		if err != nil {
+			return err
+		}
+		markerModels = append(markerModels, mongo.NewUpdateOneModel().
+			SetFilter(markerUpsertFilter(marker)).
+			SetUpdate(update).
+			SetUpsert(true))
+		batch.add(marker)
+	}
+
+	if _, err := db.Collection(MARKERS_COLLECTION).BulkWrite(ctx, markerModels, options.BulkWrite().SetOrdered(true)); err != nil {
+		return err
+	}
+	return batch.flush(ctx, db, true, nil)
 }
 
 // markerUpsertFilter is the marker's stable identity. It is a function rather
