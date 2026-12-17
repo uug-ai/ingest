@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
+	"strings"
 	"time"
 
 	"github.com/uug-ai/ingest/internal/projectfilter"
@@ -28,7 +30,7 @@ var (
 	MARKER_CATEGORY_OPTIONS_COLLECTION    = "marker_category_options"
 	MEDIA_COLLECTION                      = "media"
 
-	DatabaseName = "Kerberos"
+	DatabaseName = databaseName(os.Getenv("MONGODB_DATABASE_CLOUD"))
 	TIMEOUT      = 10 * time.Second
 )
 
@@ -596,4 +598,15 @@ func rangeIdentityFilter(doc bson.M) bson.M {
 		projectfilter.Apply(filter, organisationId, &projectId)
 	}
 	return filter
+}
+
+// databaseName returns the configured Hub database (MONGODB_DATABASE_CLOUD, set
+// by the chart from mongodb.database), or "Kerberos" when none is set. An
+// environment with its own database and a database user limited to it (quality:
+// HubQA) otherwise fails every query with Unauthorized.
+func databaseName(configured string) string {
+	if name := strings.TrimSpace(configured); name != "" {
+		return name
+	}
+	return "Kerberos"
 }
