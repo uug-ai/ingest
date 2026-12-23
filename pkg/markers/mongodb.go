@@ -32,6 +32,12 @@ var (
 
 	DatabaseName = databaseName(os.Getenv("MONGODB_DATABASE_CLOUD"))
 	TIMEOUT      = 10 * time.Second
+
+	// MEDIA_OVERLAP_LOOKBACK is how long before a marker's start a recording
+	// may have started and still overlap it, in seconds: the longest recording
+	// the overlap fallback (mediaOverlapFilter) can find. Agents cut recordings
+	// far shorter than an hour.
+	MEDIA_OVERLAP_LOOKBACK int64 = 3600
 )
 
 // AddMarkerToMongodb inserts a fresh marker (a new _id every call) together with
@@ -128,7 +134,12 @@ func addMarker(ctxTracer context.Context, tracer *opentelemetry.Tracer, client *
 		ctx = spanCtx
 	}
 
-	ctx, cancel := context.WithTimeout(ctx, TIMEOUT)
+	// The marker write and its projections each get their own deadline. The
+	// projections run after the marker is stored, so a slow projection that
+	// ate into one shared deadline failed a marker that had already been
+	// written, and left it without its options, ranges or media tags.
+	parent := ctx
+	ctx, cancel := context.WithTimeout(parent, TIMEOUT)
 	defer cancel()
 
 	// Open markers collection
@@ -193,9 +204,11 @@ func addMarker(ctxTracer context.Context, tracer *opentelemetry.Tracer, client *
 	// media tagging — are built and flushed by denormBatch, the same accumulator
 	// upsertMarkersBatch uses for many markers at once, so both entry points write
 	// exactly the same documents.
+	denormCtx, cancelDenorm := context.WithTimeout(parent, TIMEOUT)
+	defer cancelDenorm()
 	batch := newDenormBatch(time.Now().Unix())
 	batch.add(marker)
-	if err := batch.flush(ctx, db, idempotent, mediaIds); err != nil {
+	if err := batch.flush(denormCtx, db, idempotent, mediaIds); err != nil {
 		return marker, err
 	}
 
@@ -350,12 +363,23 @@ func mediaLinkFilter(marker models.Marker, key string) bson.M {
 // stance an exact empty deviceKey predicate already takes, and it costs
 // only the linkage on media written before the monitor stage began stamping
 // ownership — the trade mediaLinkFilter's doc comment already spells out.
+//
+// startTimestamp is also bounded from below, by MEDIA_OVERLAP_LOOKBACK before
+// the marker starts. Overlap itself only needs the upper bound, but without a
+// lower one the indexes on (organisationId, deviceKey, startTimestamp) give no
+// starting point: Mongo walked the device's whole history, fetching every
+// recording to test endTimestamp. On a camera with ~50k recordings that took
+// over 8 s and ran out the marker write's deadline; bounded, the same update
+// reads about an hour of recordings and takes milliseconds.
 func mediaOverlapFilter(marker models.Marker) bson.M {
 	return projectfilter.Apply(bson.M{
 		"deviceKey":      marker.DeviceId,
 		"organisationId": marker.OrganisationId,
-		"startTimestamp": bson.M{"$lte": marker.EndTimestamp},
-		"endTimestamp":   bson.M{"$gte": marker.StartTimestamp},
+		"startTimestamp": bson.M{
+			"$gte": marker.StartTimestamp - MEDIA_OVERLAP_LOOKBACK,
+			"$lte": marker.EndTimestamp,
+		},
+		"endTimestamp": bson.M{"$gte": marker.StartTimestamp},
 	}, marker.OrganisationId, marker.ProjectId)
 }
 
